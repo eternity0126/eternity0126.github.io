@@ -1,0 +1,14 @@
+{
+  "name": "Yuxuan Li",
+  "bio": "Shanghai Jiao Tong University",
+  "description": "",
+  "location": "Shanghai, China",
+  "email": "sjtulyx2003@sjtu.edu.cn",
+  "avatar": "/images/avatar.png",
+  "orcid": "https://orcid.org/0009-0009-8779-0167",
+  "github": "https://github.com/eternity0126",
+  "role": "Master's student in Information and Communication Engineering",
+  "advisor": "Weiyao Lin",
+  "advisorUrl": "https://weiyaolin.github.io/",
+  "interests": "Data compression, generative models, and 3D Gaussian Splatting (3DGS)."
+}

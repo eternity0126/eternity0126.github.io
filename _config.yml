@@ -61,6 +61,7 @@ author:
 
 # Reading Files
 include:
+  - project/fecosplat/_astro
   - .htaccess
   - _pages
   - files

@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Context trajectory viewer</title><link rel="stylesheet" href="./index.css"><style>html,body{width:100%;height:100%;margin:0;background:#101510}#error{position:absolute;inset:0;display:grid;place-items:center;color:#ddd;font:14px sans-serif;padding:24px;text-align:center}</style></head>
+<body>
+<script type="module">
+import { createViewer } from './index.js';
+import { calibratedProjection } from './calibrated-camera.mjs';
+import { playbackState, playbackPhase } from './playback-phase.mjs';
+import { contextRotationSample } from './context-orientation.mjs';
+import { bindCameraInterruption } from './camera-interruption.mjs';
+import { sampleTrajectory } from './trajectory-sample.mjs';
+const params = new URLSearchParams(location.search);
+const session = params.get('session');
+const send = data => parent.postMessage({ type: 'context-trajectory', session, ...data }, location.origin);
+try {
+  const response = await fetch(params.get('settings'));
+  if (!response.ok) throw new Error('Camera settings could not be loaded');
+  const settings = await response.json();
+  // Match Code gsplat rendering: pure sRGB pass-through (no linear-space blending or tonemap) + black background.
+  settings.highPrecisionRendering = false;
+  settings.tonemapping = 'none';
+  settings.background = { color: [0, 0, 0] };
+  const roundTrip = settings.animTracks?.[0]?.name === 'Context camera trajectory (round trip)';
+  const viewer = await createViewer({ container: document.body, contentUrl: params.get('content'), contentFilename: params.get('filename') || undefined, settings, ui: false, noanim: true });
+  let ready = false;
+  viewer.state.inputEnabled = false;
+  viewer.state.showAnnotations = false;
+  let comparisonCamera = null;
+  let cameraTransition = null;
+  let comparisonRequest = 0;
+  let comparisonProjection = null;
+  let returnTransition = null;
+  const cameraComponent = viewer.app.root.findComponents('camera')[0];
+  function applyResolutionMode(fixed) {
+    window.__FIXED_RENDER_SIZE__ = fixed ? { width: 448, height: 256 } : null;
+    window.__applyCanvasSize?.();
+    viewer.app.renderNextFrame = true;
+  }
+  function applyRenderMode(gsplatMode) {
+    const enabled = Boolean(gsplatMode);
+    const minPixelSize = enabled ? 0 : 2;
+    const minContribution = enabled ? 0 : 3;
+    cameraComponent.toneMapping = enabled ? 6 : 0; // 6 = TONEMAP_NONE (pure sRGB pass-through), 0 = TONEMAP_LINEAR
+    const sceneGsplat = viewer.app.scene?.gsplat;
+    if (sceneGsplat) {
+      sceneGsplat.antiAlias = enabled;
+      sceneGsplat.minPixelSize = minPixelSize;
+      sceneGsplat.minContribution = minContribution;
+      sceneGsplat.useTonemap = !enabled;
+      sceneGsplat.useFog = !enabled;
+      if (sceneGsplat._material?.setDefine) {
+        sceneGsplat._material.setDefine('GSPLAT_EPS2D_01', enabled);
+        sceneGsplat._material.setParameter('minPixelSize', minPixelSize);
+        sceneGsplat._material.setParameter('minContribution', minContribution);
+        sceneGsplat._material.update();
+      }
+    }
+    for (const comp of viewer.app.root.findComponents('gsplat')) {
+      const mat = comp.material || comp.instance?.material;
+      if (mat?.setDefine) {
+        mat.setDefine('GSPLAT_AA', enabled);
+        mat.setDefine('GSPLAT_EPS2D_01', enabled);
+        mat.setParameter('minPixelSize', minPixelSize);
+        mat.setParameter('minContribution', minContribution);
+        mat.update();
+      }
+    }
+    viewer.app.renderNextFrame = true;
+  }
+  let playbackRotations = [];
+  let contextKeyTimes = [];
+  function preparePlaybackRotations() {
+    const track = settings.animTracks?.[0];
+    // These annotations carry the full context pose, including the up axis.
+    if (!track || track.smoothness !== 0 || viewer.annotations.length < 2 ||
+        viewer.annotations.some(annotation => !annotation.extras?.up)) return;
+    const entity = cameraComponent.entity;
+    const position = entity.getPosition().clone();
+    const rotation = entity.getRotation().clone();
+    playbackRotations = viewer.annotations.map(annotation => {
+      const { initial } = annotation.camera;
+      entity.setPosition(...initial.position);
+      entity.lookAt(entity.getPosition().clone().set(...initial.target), entity.up.clone().set(...annotation.extras.up));
+      return entity.getRotation().clone();
+    });
+    contextKeyTimes = track.keyframes.times.slice(0, playbackRotations.length).map(frame => frame / track.frameRate);
+    entity.setPosition(position); entity.setRotation(rotation);
+  }
+  function applyPlaybackOrientation(requestedTime) {
+    if (!playbackRotations.length || comparisonCamera || viewer.state.cameraMode !== 'anim') return;
+    const time = requestedTime ?? (roundTrip ? playbackState(viewer.state.animationTime, viewer.state.animationDuration).time : viewer.state.animationTime);
+    const sample = contextRotationSample(time, contextKeyTimes);
+    const from = playbackRotations[sample.from], to = playbackRotations[sample.to];
+    cameraComponent.entity.setRotation(from.clone().slerp(from, to, sample.alpha));
+  }
+  const trackDuration = () => viewer.state.animationDuration / (roundTrip ? 2 : 1);
+  const seekPhase = (time, direction) => viewer.seek(roundTrip ? playbackPhase(time, trackDuration(), direction) : time);
+  function captureCamera() {
+    return { position: cameraComponent.entity.getPosition().clone(), rotation: cameraComponent.entity.getRotation().clone(),
+      fov: cameraComponent.fov, near: cameraComponent.nearClip, far: cameraComponent.farClip,
+      projection: Array.from(cameraComponent.projectionMatrix.data) };
+  }
+  function applyReturnTransition() {
+    const transition = returnTransition;
+    if (!transition) return false;
+    // Evaluate the authored destination directly: the entity can still contain
+    // an interrupted controller's pose on the first update after a mode switch.
+    if (!transition.target) {
+      const customProjection = cameraComponent.calculateProjection;
+      cameraComponent.calculateProjection = null;
+      const pose = sampleTrajectory(settings.animTracks[0], transition.phase);
+      cameraComponent.entity.setPosition(...pose.position);
+      applyPlaybackOrientation(transition.time);
+      cameraComponent.fov = pose.fov;
+      transition.target = captureCamera();
+      cameraComponent.calculateProjection = customProjection;
+    }
+    const fraction = Math.min(1, Math.max(0, (performance.now() - transition.started) / transition.duration));
+    const eased = fraction * fraction * (3 - 2 * fraction);
+    const { from, target } = transition;
+    cameraComponent.entity.setPosition(from.position.clone().lerp(from.position, target.position, eased));
+    cameraComponent.entity.setRotation(from.rotation.clone().slerp(from.rotation, target.rotation, eased));
+    cameraComponent.fov = from.fov + (target.fov - from.fov) * eased;
+    cameraComponent.nearClip = from.near + (target.near - from.near) * eased;
+    cameraComponent.farClip = from.far + (target.far - from.far) * eased;
+    comparisonProjection = from.projection.map((value, i) => value + (target.projection[i] - value) * eased);
+    viewer.app.renderNextFrame = true;
+    if (fraction >= 1) {
+      returnTransition = null;
+      comparisonProjection = null;
+      cameraComponent.calculateProjection = null;
+      viewer.state.animationPaused = !transition.playing;
+      send({ action: 'return-ready' });
+      report();
+    }
+    return true;
+  }
+  function comparisonArrived(index, request) {
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (comparisonCamera && comparisonRequest === request) send({ action: 'comparison-ready', index });
+    }));
+  }
+  function applyComparisonCamera() {
+    // Override the viewer's fixed-world-up orientation before capturing a return
+    // transition target, so playback and comparison use the same context roll.
+    applyPlaybackOrientation();
+    if (applyReturnTransition()) return;
+    if (!comparisonCamera) return;
+    const { initial, extras } = comparisonCamera;
+    const entity = cameraComponent.entity;
+    if (cameraTransition) {
+      const transition = cameraTransition;
+      const fraction = Math.min(1, Math.max(0, (performance.now() - transition.started) / transition.duration));
+      const eased = fraction * fraction * (3 - 2 * fraction);
+      entity.setPosition(transition.position.clone().lerp(transition.position, transition.targetPosition, eased));
+      entity.setRotation(transition.rotation.clone().slerp(transition.rotation, transition.targetRotation, eased));
+      cameraComponent.fov = transition.fov + (initial.fov - transition.fov) * eased;
+      cameraComponent.horizontalFov = true;
+      cameraComponent.nearClip = transition.near + (extras.near - transition.near) * eased;
+      cameraComponent.farClip = transition.far + (extras.far - transition.far) * eased;
+      comparisonProjection = transition.projection.map((value, i) => value + (transition.targetProjection[i] - value) * eased);
+      viewer.app.renderNextFrame = true;
+      if (fraction < 1) return;
+      cameraTransition = null;
+      comparisonArrived(transition.index, transition.request);
+    }
+    entity.setPosition(...initial.position);
+    entity.lookAt(entity.getPosition().clone().set(...initial.target), entity.up.clone().set(...extras.up));
+    // The comparison must use the context image's original FOV, not the
+    // contextZoom-narrowed trajectory FOV. Some splat renderer paths (notably
+    // compute/sort) read camera.fov instead of the calculateProjection result.
+    if (Number.isFinite(initial.fov)) cameraComponent.fov = initial.fov;
+    cameraComponent.horizontalFov = true;
+    cameraComponent.nearClip = extras.near;
+    cameraComponent.farClip = extras.far;
+  }
+  viewer.app.on('update', applyComparisonCamera);
+  function compare(index, animate = false) {
+    const annotation = viewer.annotations[index];
+    if (!annotation?.extras?.up || !annotation.extras.intrinsics) return false;
+    returnTransition = null;
+    const entity = cameraComponent.entity;
+    const position = entity.getPosition().clone();
+    const rotation = entity.getRotation().clone();
+    const projectionBefore = Array.from(cameraComponent.projectionMatrix.data);
+    const fov = cameraComponent.fov, near = cameraComponent.nearClip, far = cameraComponent.farClip;
+    comparisonCamera = { initial: annotation.camera.initial, extras: annotation.extras };
+    const projection = calibratedProjection(annotation.extras.intrinsics, annotation.extras.near, annotation.extras.far);
+    viewer.state.animationPaused = true;
+    const request = ++comparisonRequest;
+    const duration = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 700;
+    cameraTransition = null;
+    if (animate && duration > 0) {
+      entity.setPosition(...annotation.camera.initial.position);
+      entity.lookAt(entity.getPosition().clone().set(...annotation.camera.initial.target), entity.up.clone().set(...annotation.extras.up));
+      const targetRotation = entity.getRotation().clone();
+      const targetPosition = entity.getPosition().clone();
+      entity.setPosition(position); entity.setRotation(rotation);
+      cameraTransition = { position, rotation, targetPosition, targetRotation, projection: projectionBefore,
+        targetProjection: projection, fov, near, far, started: performance.now(), duration, index, request };
+    }
+    comparisonProjection = cameraTransition ? projectionBefore : projection;
+    cameraComponent.calculateProjection = matrix => matrix.set(comparisonProjection);
+    applyResolutionMode(true);
+    applyComparisonCamera();
+    if (!cameraTransition) comparisonArrived(index, request);
+    viewer.app.renderNextFrame = true;
+    return true;
+  }
+  function clearComparison() { comparisonRequest++; cameraTransition = null; returnTransition = null; comparisonCamera = null; comparisonProjection = null; cameraComponent.calculateProjection = null; applyResolutionMode(false); }
+  function report() {
+    if (!ready || returnTransition) return;
+    const state = roundTrip ? playbackState(viewer.state.animationTime, viewer.state.animationDuration)
+      : { time: viewer.state.animationTime, duration: viewer.state.animationDuration, direction: 1 };
+    send({ action: 'time', ...state, paused: viewer.state.animationPaused || viewer.state.cameraMode !== 'anim' });
+  }
+  function returnToPlayback(time, direction, playing) {
+    const from = captureCamera();
+    clearComparison();
+    viewer.state.animationPaused = true;
+    // Suppress seek's synchronous reports until the transition is established.
+    const duration = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 700;
+    const phase = roundTrip ? playbackPhase(time, trackDuration(), direction) : time;
+    returnTransition = { from, started: performance.now(), duration, playing, phase, time, target: null };
+    viewer.state.cameraMode = 'anim';
+    seekPhase(time, direction);
+    comparisonProjection = from.projection;
+    cameraComponent.calculateProjection = matrix => matrix.set(comparisonProjection);
+    viewer.app.renderNextFrame = true;
+  }
+  async function start() {
+    if (!viewer.state.loaded || ready) return;
+    if (!viewer.state.hasAnimation) { send({ action: 'error', message: 'No context trajectory is available for this scene.' }); return; }
+    preparePlaybackRotations();
+    viewer.state.inputEnabled = false;
+    viewer.state.animationPaused = true;
+    const requestedProgress = Number(params.get('progress') || 0);
+    const fraction = Number.isFinite(requestedProgress) ? Math.max(0, Math.min(1, requestedProgress)) : 0;
+    seekPhase(fraction * trackDuration(), Number(params.get('direction')) === -1 ? -1 : 1);
+    viewer.state.cameraMode = 'anim';
+    viewer.state.animationPaused = params.get('playing') !== '1';
+    const context = params.get('context');
+    if (context !== null && (!Number.isInteger(Number(context)) || !viewer.annotations[Number(context)])) {
+      send({ action: 'error', message: 'Context camera data is unavailable. Regenerate camera settings first.' }); return;
+    }
+    if (context !== null) {
+      if (!compare(Number(context))) { send({ action: 'error', message: 'Full context camera data is unavailable. Restart the dev server to regenerate settings.' }); return; }
+    }
+    ready = true;
+    applyResolutionMode(context !== null);
+    applyRenderMode(true);
+    // Let the seek reach the canvas before the host swaps this frame in.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    send({ action: 'ready', duration: trackDuration() });
+    report();
+  }
+  viewer.events.on('loaded:changed', start);
+  viewer.events.on('animationTime:changed', report);
+  viewer.events.on('animationPaused:changed', report);
+  const unbindInterruption = bindCameraInterruption(viewer, report, () => ready && !comparisonCamera && !returnTransition);
+  start();
+  window.addEventListener('message', event => {
+    if (event.source !== parent || event.origin !== location.origin || event.data?.type !== 'context-trajectory' || event.data.session !== session || !ready) return;
+    const { action, time, direction = 1, playing = false } = event.data;
+    if (action === 'play') {
+      if (returnTransition) returnTransition.playing = true;
+      else if (viewer.state.cameraMode !== 'anim') {
+        const state = roundTrip ? playbackState(viewer.state.animationTime, viewer.state.animationDuration)
+          : { time: viewer.state.animationTime, direction: 1 };
+        returnToPlayback(state.time, state.direction, true);
+      } else { clearComparison(); viewer.state.cameraMode = 'anim'; viewer.state.animationPaused = false; }
+    }
+    if (action === 'pause') {
+      if (returnTransition) returnTransition.playing = false;
+      viewer.state.animationPaused = true;
+    }
+    if (action === 'seek' && Number.isFinite(time)) { clearComparison(); viewer.state.animationPaused = true; seekPhase(time, direction); }
+    if (action === 'return' && Number.isFinite(time)) returnToPlayback(time, direction, playing);
+    if (action === 'compare' && Number.isInteger(time)) {
+      if (!viewer.annotations[time]) { send({ action: 'comparison-error', message: 'Context camera data is unavailable. Regenerate camera settings first.' }); return; }
+      if (!compare(time, true)) send({ action: 'comparison-error', message: 'Full context camera data is unavailable. Restart the dev server to regenerate settings.' });
+    }
+    if (action === 'destroy') { unbindInterruption(); clearComparison(); ready = false; viewer.destroy(); return; }
+    report();
+  });
+  window.addEventListener('pagehide', () => { unbindInterruption(); viewer.destroy(); });
+} catch (error) {
+  const message = 'The 3D scene could not be loaded. Check the PLY and camera settings.';
+  const text = document.createElement('p'); text.id = 'error'; text.textContent = message; document.body.appendChild(text);
+  send({ action: 'error', message });
+}
+</script>
+</body>
+</html>
