@@ -32,3 +32,5 @@
 .comparison-scroll{max-width:100%;-webkit-overflow-scrolling:touch}
 @media(max-width:960px){.demo-card[data-layout=plan-b] .context-panel{width:100%}}
 html,body{overflow-x:clip}
+.publication-venue{margin:18px 0 0;font-family:var(--page-font-display);font-size:28px;font-weight:700;letter-spacing:-.02em;color:#16222e;line-height:1.2}
+@media(max-width:600px){.publication-venue{font-size:24px}}
